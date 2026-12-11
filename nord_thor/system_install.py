@@ -14,6 +14,8 @@ import tempfile
 
 from pathlib import Path
 
+from .approval import authorize, decision_response
+from .graphical_consent import consent_provider
 from .authentication import MAX_ARCHIVE_SIZE, copy_bounded
 from .installation import (
     _commit_transaction,
@@ -98,6 +100,15 @@ def approve_at_console(review, operation):
     )
 
     return response == operation
+
+
+def console_authorization_provider(challenge):
+    approved = approve_at_console(
+        challenge["review"],
+        challenge["operation"],
+    )
+
+    return decision_response(challenge, approved)
 
 
 def prepare_committed_bundle(
@@ -206,7 +217,9 @@ def prepare_committed_bundle(
             raise
 
 
-def install_system_application(filename, publisher):
+def install_system_application(
+    filename, publisher, *, approval_provider=None
+):
     """Install from the protected administrative inbox."""
 
     require_administrator()
@@ -223,9 +236,17 @@ def install_system_application(filename, publisher):
             "Unsupported system architecture."
         )
 
-    if not sys.stdin.isatty():
+    if approval_provider is None:
+        if not sys.stdin.isatty():
+            raise SystemInstallationError(
+                "Interactive administrative console required."
+            )
+
+        approval_provider = console_authorization_provider
+
+    if not callable(approval_provider):
         raise SystemInstallationError(
-            "Interactive administrative console required."
+            "Invalid administrative authorization provider."
         )
 
     from nord_user_api.api import UserAPI
@@ -325,8 +346,8 @@ def install_system_application(filename, publisher):
             SYSTEM_STORE,
             policy,
             "x86_64",
-            approve=lambda review: approve_at_console(
-                review, "install"
+            approve=lambda review: authorize(
+                review, "install", approval_provider
             ),
         )
 
@@ -376,6 +397,7 @@ def install_system_application(filename, publisher):
             )
 
             publication_review = {
+                "publisher": matches[0]["manifest"]["publisher"],
                 "application": identifier,
                 "version": root["version"],
                 "artifactSha256": (
@@ -384,9 +406,10 @@ def install_system_application(filename, publisher):
                 "publicationSha256": receipt["sha256"],
             }
 
-            if not approve_at_console(
+            if not authorize(
                 publication_review,
                 "publish",
+                approval_provider,
             ):
                 raise SystemInstallationError(
                     "Application publication denied."
@@ -434,15 +457,35 @@ def main(argv=None):
 
     parser.add_argument("package")
     parser.add_argument("--publisher", required=True)
+    parser.add_argument(
+        "--graphical-consent",
+        action="store_true",
+        help="Require native graphical consent before console approval",
+    )
 
     arguments = parser.parse_args(argv)
 
     os.umask(0o022)
 
     try:
+        provider = None
+
+        if arguments.graphical_consent:
+            require_administrator()
+
+            if not sys.stdin.isatty():
+                raise SystemInstallationError(
+                    "Administrative console required."
+                )
+
+            provider = consent_provider(
+                console_authorization_provider
+            )
+
         result = install_system_application(
             arguments.package,
             arguments.publisher,
+            approval_provider=provider,
         )
 
         print(json.dumps(result, indent=2))
