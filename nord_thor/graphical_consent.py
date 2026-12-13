@@ -89,7 +89,7 @@ def session_environment():
     raise ValueError("Active NordOS graphical session unavailable.")
 
 
-def presentation(challenge):
+def transaction_metadata(challenge):
     operation = challenge["operation"]
     review = challenge["review"]
 
@@ -124,6 +124,13 @@ def presentation(challenge):
 
     else:
         raise ValueError("Unsupported authorization operation.")
+
+    return application, publisher, version, details
+
+
+def presentation(challenge):
+    application, publisher, version, details = transaction_metadata(challenge)
+    operation = challenge["operation"]
 
     return [
         application,

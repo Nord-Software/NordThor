@@ -194,9 +194,21 @@ Package construction and signing do not authorize installation.
 
 ## Administrative installation
 
-The initial NordOS administrative installer requires root,
-an interactive console, a protected package inbox, and a
-system-owned publisher trust policy.
+The NordOS administrative installer requires root, a protected
+package inbox and a system-owned publisher trust policy. The
+default approval path requires an interactive console.
+
+In an isolated development session Heimdall can supply a trusted
+desktop UID and a private compositor connection through
+`--protected-session UID FD`. Thor checks the account against
+`nord-admin`, binds each reply to its operation, nonce and review
+digest, and invokes the native PAM helper on a fresh credential
+stream. Failed or interrupted requests have no console fallback.
+
+Install commits a verified package to the system store. Publish
+requires a separate approval to register its application. Declining
+the second prompt can leave a committed, unpublished package.
+The legacy `--graphical-consent` option still requires the console.
 
 It reuses the native transaction engine and the existing
 NordOS administrative publication infrastructure.

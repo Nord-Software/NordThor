@@ -7,11 +7,13 @@ import platform
 import plistlib
 import re
 import shutil
+import socket
 import sqlite3
 import stat
 import sys
 import tempfile
 
+from contextlib import ExitStack
 from pathlib import Path
 
 from .approval import authorize, decision_response
@@ -457,7 +459,15 @@ def main(argv=None):
 
     parser.add_argument("package")
     parser.add_argument("--publisher", required=True)
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--protected-session",
+        type=int,
+        nargs=2,
+        metavar=("UID", "FD"),
+        help="Use the isolated session's private authorization channel",
+    )
+    mode.add_argument(
         "--graphical-consent",
         action="store_true",
         help="Require native graphical consent before console approval",
@@ -482,11 +492,22 @@ def main(argv=None):
                 console_authorization_provider
             )
 
-        result = install_system_application(
-            arguments.package,
-            arguments.publisher,
-            approval_provider=provider,
-        )
+        with ExitStack() as stack:
+            if arguments.protected_session:
+                from .protected_authorization import protected_provider
+
+                require_administrator()
+                uid, descriptor = arguments.protected_session
+                if descriptor < 3:
+                    raise SystemInstallationError("Invalid authorization descriptor.")
+                channel = stack.enter_context(socket.socket(fileno=descriptor))
+                provider = protected_provider(channel, uid)
+
+            result = install_system_application(
+                arguments.package,
+                arguments.publisher,
+                approval_provider=provider,
+            )
 
         print(json.dumps(result, indent=2))
 
