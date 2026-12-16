@@ -209,6 +209,98 @@ class PackageInventory:
 
                 return True
 
+    def record_removed(
+        self,
+        package,
+        version,
+        architecture,
+        *,
+        expected_artifact_sha256,
+    ):
+        """Record an authorized package removal.
+
+        Reserved for trusted transaction infrastructure.
+        Does not authorize removal or modify application payloads.
+        """
+
+        if not valid_identifier(package):
+            raise InventoryError("Invalid package identity.")
+
+        if (
+            not isinstance(expected_artifact_sha256, str)
+            or not SHA256.fullmatch(expected_artifact_sha256)
+        ):
+            raise InventoryError("Invalid artifact checksum.")
+
+        identity = (package, version, architecture)
+
+        with closing(self.connect(writable=True)) as database:
+            with database:
+                database.execute("BEGIN IMMEDIATE")
+
+                target = database.execute("""
+                    SELECT artifact_sha256
+                    FROM packages
+                    WHERE package = ?
+                      AND version = ?
+                      AND architecture = ?
+                """, identity).fetchone()
+
+                if target is None:
+                    raise InventoryError(
+                        "Package is not installed."
+                    )
+
+                if target[0] != expected_artifact_sha256:
+                    raise InventoryError(
+                        "Installed artifact has changed."
+                    )
+
+                records = database.execute("""
+                    SELECT package, version,
+                           architecture, manifest
+                    FROM packages
+                """).fetchall()
+
+                for name, release, arch, encoded in records:
+                    manifest = json.loads(encoded)
+                    validate_manifest(manifest)
+
+                    if (
+                        manifest["package"],
+                        manifest["version"],
+                        manifest["architecture"],
+                    ) != (name, release, arch):
+                        raise InventoryError(
+                            "Invalid inventory record."
+                        )
+
+                    if (
+                        manifest["dependencies"].get(package)
+                        == version
+                    ):
+                        raise InventoryError(
+                            f"Package required by {name}."
+                        )
+
+                removed = database.execute("""
+                    DELETE FROM packages
+                    WHERE package = ?
+                      AND version = ?
+                      AND architecture = ?
+                      AND artifact_sha256 = ?
+                """, (
+                    *identity,
+                    expected_artifact_sha256,
+                ))
+
+                if removed.rowcount != 1:
+                    raise InventoryError(
+                        "Package removal conflict."
+                    )
+
+                return True
+
     def installed(self, package=None):
         """Read installed package records without mutation."""
 

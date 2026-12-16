@@ -1472,6 +1472,213 @@ class AuthenticationTests(unittest.TestCase):
             )
 
 
+    def removal_fixture(self):
+        policy = self.publication_fixture()
+        result = self.publish_application(policy)
+        return policy, result
+
+    def remove_application(self, policy, provider=None):
+        from nord_thor.approval import decision_response
+        from nord_thor.removal_transaction import (
+            remove_development_application,
+        )
+
+        return remove_development_application(
+            self.root,
+            "nord-editor",
+            "1.0.0",
+            "x86_64",
+            policy,
+            provider=provider or (
+                lambda challenge:
+                    decision_response(challenge, True)
+            ),
+        )
+
+    def test_remove_preserves_documents_and_reinstall(self):
+        import os
+        from unittest.mock import patch
+        from nord_thor.inventory import PackageInventory
+        from nord_user_api.api import UserAPI
+        from nord_user_api.discovery import provision
+
+        policy, installed = self.removal_fixture()
+        home = Path(installed["userSpace"])
+        active = Path(installed["publication"])
+
+        documents = home / "Documents"
+        documents.mkdir(exist_ok=True)
+
+        document = documents / "Lifecycle Test.txt"
+        document.write_text("Preserve this document.")
+
+        inventory = PackageInventory(
+            self.root / "inventory.sqlite3"
+        )
+
+        with patch(
+            "nord_user_api.backends._TRUSTED_UID",
+            os.geteuid(),
+        ):
+            api = UserAPI(
+                home=home,
+                application_space=installed["applicationSpace"],
+            )
+
+            provision(
+                api,
+                "nord.editor",
+                report=lambda message: None,
+            )
+
+            self.assertIn(
+                "nord.editor", api.installed_applications()
+            )
+
+            result = self.remove_application(policy)
+
+            self.assertEqual(result["state"], "removed")
+            self.assertFalse(active.exists())
+            self.assertEqual(inventory.installed(), [])
+            self.assertEqual(api.discover_applications(), [])
+
+            self.assertEqual(
+                document.read_text(),
+                "Preserve this document.",
+            )
+
+            staged, policy = self.review_fixture()
+            self.commit(staged, policy)
+            self.publish_application(policy)
+
+            provision(
+                api,
+                "nord.editor",
+                report=lambda message: None,
+            )
+
+            self.assertTrue(active.exists())
+            self.assertEqual(len(inventory.installed()), 1)
+
+            self.assertIn(
+                "nord.editor",
+                [app["id"] for app in api.discover_applications()],
+            )
+
+            self.assertEqual(
+                document.read_text(),
+                "Preserve this document.",
+            )
+
+    def test_remove_denial_preserves_installation(self):
+        from nord_thor.approval import decision_response
+        from nord_thor.removal import RemovalError
+        from nord_thor.inventory import PackageInventory
+
+        policy, installed = self.removal_fixture()
+
+        with self.assertRaises(RemovalError):
+            self.remove_application(
+                policy,
+                provider=lambda challenge:
+                    decision_response(challenge, False),
+            )
+
+        self.assertTrue(
+            Path(installed["publication"]).exists()
+        )
+
+        inventory = PackageInventory(
+            self.root / "inventory.sqlite3"
+        )
+
+        self.assertEqual(len(inventory.installed()), 1)
+
+    def test_remove_inventory_failure_rolls_back(self):
+        from unittest.mock import patch
+        from nord_thor.inventory import PackageInventory
+
+        policy, installed = self.removal_fixture()
+
+        with patch.object(
+            PackageInventory,
+            "record_removed",
+            side_effect=RuntimeError("Simulated failure"),
+        ):
+            with self.assertRaises(RuntimeError):
+                self.remove_application(policy)
+
+        self.assertTrue(
+            Path(installed["publication"]).exists()
+        )
+
+        self.assertFalse(
+            (self.root / "removal-pending").exists()
+        )
+
+    def test_remove_interruption_before_commit(self):
+        from unittest.mock import patch
+        from nord_thor.inventory import PackageInventory
+        from nord_thor.removal_transaction import (
+            recover_development_removal,
+        )
+
+        policy, installed = self.removal_fixture()
+
+        with patch.object(
+            PackageInventory,
+            "record_removed",
+            side_effect=KeyboardInterrupt,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.remove_application(policy)
+
+        self.assertFalse(
+            Path(installed["publication"]).exists()
+        )
+
+        result = recover_development_removal(self.root)
+
+        self.assertEqual(result["state"], "rolled-back")
+        self.assertTrue(
+            Path(installed["publication"]).exists()
+        )
+
+    def test_remove_interruption_after_commit(self):
+        from unittest.mock import patch
+        from nord_thor.inventory import PackageInventory
+        from nord_thor.removal_transaction import (
+            recover_development_removal,
+        )
+
+        policy, installed = self.removal_fixture()
+        original = PackageInventory.record_removed
+
+        def interrupted(inventory, *args, **kwargs):
+            original(inventory, *args, **kwargs)
+            raise KeyboardInterrupt
+
+        with patch.object(
+            PackageInventory,
+            "record_removed",
+            interrupted,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.remove_application(policy)
+
+        result = recover_development_removal(self.root)
+
+        self.assertEqual(result["state"], "removed")
+        self.assertFalse(
+            Path(installed["publication"]).exists()
+        )
+
+        inventory = PackageInventory(
+            self.root / "inventory.sqlite3"
+        )
+
+        self.assertEqual(inventory.installed(), [])
+
     def test_admin_publication_preparation(self):
         from nord_thor.inventory import PackageInventory
         from nord_thor.system_install import (

@@ -9,7 +9,7 @@ class ApprovalError(ValueError):
     pass
 
 
-OPERATIONS = frozenset({"install", "publish"})
+OPERATIONS = frozenset({"install", "publish", "remove"})
 
 
 def canonical(document):

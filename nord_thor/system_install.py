@@ -97,9 +97,14 @@ def approve_at_console(review, operation):
         flush=True,
     )
 
-    response = input(
-        f"Type {operation} to approve this transaction: "
+    print(
+        f"Type {operation} to approve this transaction: ",
+        end="",
+        file=sys.stderr,
+        flush=True,
     )
+
+    response = input()
 
     return response == operation
 
@@ -286,18 +291,26 @@ def install_system_application(
         SYSTEM_STORE / "inventory.sqlite3"
     )
 
-    with installation_lock(SYSTEM_STORE):
-        if not inventory.path.exists():
-            inventory.initialize()
-
-        protected_input(inventory.path)
-
-        if inventory.path.stat().st_mode & 0o077:
-            raise SystemInstallationError(
-                "Inventory must be private."
-            )
-
     with transaction_lock():
+
+        with installation_lock(SYSTEM_STORE):
+
+            if os.path.lexists(
+                SYSTEM_STORE / "removal-pending"
+            ):
+                raise SystemInstallationError(
+                    "Interrupted removal requires recovery."
+                )
+
+            if not inventory.path.exists():
+                inventory.initialize()
+
+            protected_input(inventory.path)
+
+            if inventory.path.stat().st_mode & 0o077:
+                raise SystemInstallationError(
+                    "Inventory must be private."
+                )
 
         staged = stage_transaction(
             package_input,
@@ -453,6 +466,12 @@ def install_system_application(
 
 
 def main(argv=None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+
+    if argv and argv[0] in ("remove", "recover-removal"):
+        from .system_removal import main as removal_main
+        return removal_main(argv)
+
     parser = argparse.ArgumentParser(
         prog="nord-thor-admin"
     )
