@@ -1679,6 +1679,135 @@ class AuthenticationTests(unittest.TestCase):
 
         self.assertEqual(inventory.installed(), [])
 
+    def test_remove_retains_only_transaction_metadata(self):
+        from nord_thor.inventory import PackageInventory
+
+        policy, installed = self.removal_fixture()
+
+        inventory = PackageInventory(
+            self.root / "inventory.sqlite3"
+        )
+
+        record = inventory.installed()[0]
+        artifact = self.root / "objects" / record["artifactSha256"]
+
+        self.assertTrue(artifact.is_dir())
+
+        result = self.remove_application(policy)
+
+        self.assertEqual(result["state"], "removed")
+        self.assertFalse(artifact.exists())
+        self.assertFalse(Path(installed["publication"]).exists())
+        self.assertEqual(inventory.installed(), [])
+
+        history = Path(result["history"])
+
+        self.assertEqual(
+            {entry.name for entry in history.iterdir()},
+            {"journal.json", "cleanup-authorized"},
+        )
+
+    def test_remove_restores_quarantined_package_object(self):
+        from unittest.mock import patch
+        from nord_thor.inventory import PackageInventory
+        from nord_thor.removal_transaction import (
+            recover_development_removal,
+        )
+
+        policy, installed = self.removal_fixture()
+
+        inventory = PackageInventory(
+            self.root / "inventory.sqlite3"
+        )
+
+        record = inventory.installed()[0]
+        artifact = self.root / "objects" / record["artifactSha256"]
+        original_inode = artifact.stat().st_ino
+
+        with patch.object(
+            PackageInventory,
+            "record_removed",
+            side_effect=KeyboardInterrupt,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.remove_application(policy)
+
+        self.assertFalse(artifact.exists())
+
+        pending = self.root / "removal-pending"
+
+        self.assertTrue((pending / "object").is_dir())
+
+        result = recover_development_removal(self.root)
+
+        self.assertEqual(result["state"], "rolled-back")
+        self.assertEqual(artifact.stat().st_ino, original_inode)
+        self.assertEqual(inventory.installed(), [record])
+        self.assertTrue(Path(installed["publication"]).exists())
+        self.assertFalse(pending.exists())
+
+    def test_remove_resumes_interrupted_payload_cleanup(self):
+        import shutil
+        from unittest.mock import patch
+        from nord_thor.inventory import PackageInventory
+        from nord_thor.removal_transaction import (
+            recover_development_removal,
+        )
+
+        policy, installed = self.removal_fixture()
+
+        inventory = PackageInventory(
+            self.root / "inventory.sqlite3"
+        )
+
+        record = inventory.installed()[0]
+        artifact = self.root / "objects" / record["artifactSha256"]
+
+        pending = self.root / "removal-pending"
+        retired = pending / Path(installed["publication"]).name
+        original = shutil.rmtree
+
+        def interrupted(path, *args, **kwargs):
+            if Path(path) == retired:
+                files = [
+                    entry for entry in retired.rglob("*")
+                    if entry.is_file() and not entry.is_symlink()
+                ]
+
+                self.assertTrue(files)
+                files[0].unlink()
+                raise KeyboardInterrupt
+
+            return original(path, *args, **kwargs)
+
+        with patch(
+            "nord_thor.removal_transaction.shutil.rmtree",
+            side_effect=interrupted,
+        ):
+            with self.assertRaises(KeyboardInterrupt):
+                self.remove_application(policy)
+
+        self.assertEqual(inventory.installed(), [])
+        self.assertFalse(artifact.exists())
+        self.assertTrue(retired.exists())
+        self.assertTrue((pending / "cleanup-authorized").is_file())
+
+        result = recover_development_removal(self.root)
+
+        self.assertEqual(result["state"], "removed")
+        self.assertFalse(pending.exists())
+        self.assertFalse(artifact.exists())
+
+        self.assertEqual(
+            {entry.name for entry in Path(result["history"]).iterdir()},
+            {"journal.json", "cleanup-authorized"},
+        )
+
+        self.assertEqual(
+            recover_development_removal(self.root)["state"],
+            "none",
+        )
+
     def test_admin_publication_preparation(self):
         from nord_thor.inventory import PackageInventory
         from nord_thor.system_install import (

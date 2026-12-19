@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import stat
 import tempfile
 import uuid
 
@@ -17,6 +18,7 @@ from .installation import (
 from .inventory import PackageInventory
 from .inventory_lookup import matching_record
 from .removal import RemovalError, review_removal
+from .package import SHA256
 from .resolver import package_identity
 from .staging import sync_directory, validate_staging_root
 from .system_install import prepare_committed_bundle
@@ -74,9 +76,18 @@ def recover_locked(store, applications, inventory):
 
     validate_staging_root(pending)
 
-    journal = json.loads(
-        (pending / "journal.json").read_text()
-    )
+    journal_path = pending / "journal.json"
+    info = journal_path.lstat()
+
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or info.st_mode & 0o077
+    ):
+        raise RemovalError("Invalid removal journal.")
+
+    journal = json.loads(journal_path.read_text())
 
     review = journal["review"]
     record = journal["record"]
@@ -87,7 +98,43 @@ def recover_locked(store, applications, inventory):
     active = applications / filename
     retired = pending / filename
 
+    artifact = record["artifactSha256"]
+
+    if (
+        not SHA256.fullmatch(artifact)
+        or artifact != review["artifactSha256"]
+        or record["manifest"]["type"] != "application"
+        or review["operation"] != "remove"
+        or identity != (
+            review["package"],
+            review["version"],
+            review["architecture"],
+        )
+    ):
+        raise RemovalError("Invalid removal journal identity.")
+
+    objects = store / "objects"
+    validate_staging_root(objects)
+
+    committed_object = objects / artifact
+    retired_object = pending / "object"
+
     current = matching_record(inventory, identity)
+    cleanup = pending / "cleanup-authorized"
+    cleanup_started = os.path.lexists(cleanup)
+
+    if cleanup_started:
+        info = cleanup.lstat()
+
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_nlink != 1
+            or info.st_mode & 0o077
+            or info.st_size != 0
+            or current is not None
+        ):
+            raise RemovalError("Invalid removal cleanup state.")
 
     def verify(path):
         receipt = verify_published(
@@ -122,16 +169,79 @@ def recover_locked(store, applications, inventory):
                 "Ambiguous interrupted retirement."
             )
 
+        if os.path.lexists(retired_object):
+            if os.path.lexists(committed_object):
+                raise RemovalError(
+                    "Ambiguous package object rollback."
+                )
+
+            validate_staging_root(retired_object)
+            retired_object.rename(committed_object)
+            sync_directory(objects)
+            sync_directory(pending)
+
+        validate_staging_root(committed_object)
+
         state = "rolled-back"
 
     elif current is None:
-        # Inventory deletion committed.
-        if os.path.lexists(active) or not retired.exists():
+        # Inventory deletion committed. Never restore payloads.
+        if os.path.lexists(active):
             raise RemovalError(
                 "Inconsistent completed removal."
             )
 
-        verify(retired)
+        if any(
+            item["artifactSha256"] == artifact
+            for item in inventory.installed()
+        ):
+            raise RemovalError(
+                "Application artifact remains referenced."
+            )
+
+        if not cleanup_started:
+            verify(retired)
+
+            if os.path.lexists(committed_object):
+                if os.path.lexists(retired_object):
+                    raise RemovalError(
+                        "Ambiguous retired package object."
+                    )
+
+                validate_staging_root(committed_object)
+                committed_object.rename(retired_object)
+                sync_directory(objects)
+                sync_directory(pending)
+
+            validate_staging_root(retired_object)
+
+            # Persist the verified cleanup boundary before deletion.
+            descriptor = os.open(
+                cleanup,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o600,
+            )
+
+            try:
+                os.fsync(descriptor)
+            finally:
+                os.close(descriptor)
+
+            sync_directory(pending)
+
+        if os.path.lexists(committed_object):
+            raise RemovalError(
+                "Unexpected active package object during cleanup."
+            )
+
+        # Deletion is resumable, including partially removed trees.
+        for payload in (retired, retired_object):
+            if os.path.lexists(payload):
+                protected_directory(payload, os.geteuid())
+                shutil.rmtree(payload)
+                sync_directory(pending)
+
         state = "removed"
 
     else:
@@ -226,6 +336,17 @@ def _remove_application(
 
             record = matching_record(inventory, identity)
 
+            artifact = record["artifactSha256"]
+
+            if any(
+                item["artifactSha256"] == artifact
+                and package_identity(item["manifest"]) != identity
+                for item in inventory.installed()
+            ):
+                raise RemovalError(
+                    "Application artifact has another inventory owner."
+                )
+
             snapshot, expected = prepare_committed_bundle(
                 record,
                 store / "objects",
@@ -307,6 +428,15 @@ def _remove_application(
                 review["application"],
                 owner=os.geteuid(),
             )
+
+            objects = store / "objects"
+            committed_object = objects / review["artifactSha256"]
+
+            validate_staging_root(committed_object)
+            committed_object.rename(pending / "object")
+
+            sync_directory(objects)
+            sync_directory(pending)
 
             inventory.record_removed(
                 *identity,
