@@ -12,13 +12,17 @@ Thor provides native package management for NordOS.
 
 ## Development status
 
-Initial read-only .npkg package inspection.
+Thor supports inspecting, building and verifying native `.npkg`
+packages, exact-version dependency planning, transaction staging and
+review, and installed-package inventory. The NordOS development VM
+also exercises authorized installation and publication, dependency
+reuse, and recoverable package removal.
 
-Package inspection validates structure and payload checksums.
-It does not authenticate publishers or authorize installation.
-
-Dependency resolution, installation, inventory, rollback and
-repository management remain under development.
+Publishing an installed application is a separate authorized operation.
+User registration and launch go through the Nord User API. A production
+package repository and OS update service are not part of this workflow.
+See the [application lifecycle](https://github.com/serjykalstryke/NordOS/blob/main/implementations/nordos-independent/tests/write-lifecycle.md) and
+[protected dependency reuse](https://github.com/serjykalstryke/NordOS/blob/main/implementations/nordos-independent/tests/dependency-reuse.md) tests.
 
 ## Development
 
@@ -94,9 +98,8 @@ The verify and stage commands accept --system-trust.
 Development staging without system trust remains available
 but does not authorize installation.
 
-A future installation service must independently enforce
-system trust, including reused dependencies, and revalidate
-transactions before activation.
+The administrative installer revalidates trust and transactions
+before activation, including packages reused from the system store.
 
 ## Transaction review
 
@@ -106,9 +109,9 @@ publisher policy, artifact identities and dependency plans.
 An approval digest binds a decision to the reviewed receipt.
 Digest matching does not independently grant installation authority.
 
-Transactions involving previously installed packages cannot
-yet pass trusted review because the inventory does not preserve
-sufficient publisher provenance.
+Trusted review of reused packages requires recorded publisher
+provenance. Older inventory entries without that provenance
+are ineligible for trusted reuse.
 
 Review performs no installation or inventory mutation.
 
