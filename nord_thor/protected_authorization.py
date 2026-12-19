@@ -10,6 +10,7 @@ import struct
 import subprocess
 
 from .approval import ApprovalError, decision_response
+from .dependency_review import dependency_review, encode
 from .graphical_consent import transaction_metadata
 from .package import SHA256, valid_identifier, valid_version
 
@@ -59,6 +60,14 @@ def validate_channel(channel):
 
 
 def request_packet(challenge, account):
+    return _packet(challenge, account, dependency_review(challenge))
+
+
+def _packet(challenge, account, review):
+    if not ACCOUNT.fullmatch(account):
+        raise ApprovalError("Invalid administrator.")
+    if review is not None:
+        return encode(challenge, account, review)
     application, publisher, version, _ = transaction_metadata(challenge)
     if (
         not valid_identifier(application)
@@ -97,14 +106,24 @@ def protected_provider(channel, uid):
     channel.set_inheritable(False)
     channel.settimeout(95)
 
+    pending = None
+
     def provider(challenge):
+        nonlocal pending
+        # A Publish attempt consumes the preceding Install even if it fails.
+        previous, pending = pending, None
         denied = decision_response(challenge, False)
         if session_administrator(uid) != account:
             return denied
 
-        packet = request_packet(challenge, account)
+        review = dependency_review(challenge)
+        if challenge["operation"] == "publish" and (review is not None or previous is not None):
+            if review is None or previous != review.binding:
+                return denied
+        packet = _packet(challenge, account, review)
+        protocol = "NORD-AUTH-RESULT-3" if review is not None else "NORD-AUTH-RESULT-2"
         expected = "\n".join((
-            "NORD-AUTH-RESULT-2", challenge["nonce"], challenge["digest"],
+            protocol, challenge["nonce"], challenge["digest"],
             challenge["operation"].capitalize(), "submitted",
         )).encode("ascii")
 
@@ -127,6 +146,10 @@ def protected_provider(channel, uid):
         # channel here also covers a session that ended during PAM.
         if select.select([channel], [], [], 0)[0]:
             return denied
-        return decision_response(challenge, session_administrator(uid) == account)
+        if session_administrator(uid) != account:
+            return denied
+        if review is not None and challenge["operation"] == "install":
+            pending = review.binding
+        return decision_response(challenge, True)
 
     return provider

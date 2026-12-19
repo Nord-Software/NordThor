@@ -22,13 +22,16 @@ from .authentication import MAX_ARCHIVE_SIZE, copy_bounded
 from .installation import (
     _commit_transaction,
     installation_lock,
+    require_no_pending_transactions,
     verify_object,
 )
 from .inventory import PackageInventory
 from .package import valid_identifier
 from .preparation import extract_verified_payload
 from .resolver import package_identity
-from .staging import stage_transaction
+from .protected_dependencies import (
+    attach_committed, native_validator, publication_details, stage_application,
+)
 from .trust import load_system_policy
 
 
@@ -124,6 +127,7 @@ def prepare_committed_bundle(
     quarantine,
     policy,
     architecture,
+    *, approved_plan=None,
 ):
     """Prepare publication from a verified committed artifact."""
 
@@ -134,7 +138,6 @@ def prepare_committed_bundle(
     if (
         manifest["type"] != "application"
         or len(manifest["applications"]) != 1
-        or manifest["dependencies"]
         or architecture != "x86_64"
         or manifest["architecture"] != architecture
     ):
@@ -187,11 +190,15 @@ def prepare_committed_bundle(
                 "Expected one native application bundle."
             )
 
+        if manifest["dependencies"]:
+            attach_committed(record, objects, scratch, bundles[0], policy, approved_plan)
+
         snapshot, receipt = prepare_snapshot(
             payload,
             bundles[0].name,
             quarantine,
             os.geteuid(),
+            reflink=bool(manifest["dependencies"]),
         )
 
         try:
@@ -295,12 +302,7 @@ def install_system_application(
 
         with installation_lock(SYSTEM_STORE):
 
-            if os.path.lexists(
-                SYSTEM_STORE / "removal-pending"
-            ):
-                raise SystemInstallationError(
-                    "Interrupted removal requires recovery."
-                )
+            require_no_pending_transactions(SYSTEM_STORE)
 
             if not inventory.path.exists():
                 inventory.initialize()
@@ -312,59 +314,37 @@ def install_system_application(
                     "Inventory must be private."
                 )
 
-        staged = stage_transaction(
-            package_input,
-            [],
-            inventory,
-            STAGING,
-            "x86_64",
-            trust_policy=policy,
-        )
+        with stage_application(
+            package_input, inventory, STAGING, policy, protected_input,
+        ) as (staging, staged):
+            root = staged["plan"]["root"]
+            selected = staged["plan"]["packages"][-1]
+            dependent = bool(selected["dependencies"])
+            identifier = selected["applications"][0]
 
-        root = staged["plan"]["root"]
+            api = UserAPI(application_space=SPACE)
 
-        packages = staged["plan"]["packages"]
+            if identifier in (
+                reserved_identities(api)
+                | retired_identities(RETIRED)
+            ):
+                raise SystemInstallationError(
+                    "Application identity already registered."
+                )
 
-        if len(packages) != 1:
-            raise SystemInstallationError(
-                "Initial system installation supports "
-                "standalone applications only."
+            committed = _commit_transaction(
+                staging,
+                staged["transaction"],
+                SYSTEM_STORE,
+                policy,
+                "x86_64",
+                validate_payload=native_validator() if dependent else None,
+                approve=lambda review: (
+                    review["receiptSha256"] == staged["receiptSha256"]
+                    and review["plan"] == staged["plan"]
+                    and authorize(review, "install", approval_provider)
+                ),
             )
-
-        selected = packages[0]
-
-        if (
-            selected["type"] != "application"
-            or len(selected["applications"]) != 1
-            or selected["dependencies"]
-            or selected["architecture"] != "x86_64"
-        ):
-            raise SystemInstallationError(
-                "Unsupported application package."
-            )
-
-        identifier = selected["applications"][0]
-
-        api = UserAPI(application_space=SPACE)
-
-        if identifier in (
-            reserved_identities(api)
-            | retired_identities(RETIRED)
-        ):
-            raise SystemInstallationError(
-                "Application identity already registered."
-            )
-
-        committed = _commit_transaction(
-            STAGING,
-            staged["transaction"],
-            SYSTEM_STORE,
-            policy,
-            "x86_64",
-            approve=lambda review: authorize(
-                review, "install", approval_provider
-            ),
-        )
 
         result = {
             "transaction": staged["transaction"],
@@ -403,13 +383,18 @@ def install_system_application(
                     "Committed package record missing."
                 )
 
-            snapshot, receipt = prepare_committed_bundle(
-                matches[0],
-                SYSTEM_STORE / "objects",
-                TRANSACTIONS,
-                policy,
-                "x86_64",
-            )
+            if (committed["receiptSha256"] != staged["receiptSha256"]
+                    or matches[0]["artifactSha256"] != selected["artifactSha256"]):
+                raise SystemInstallationError("Commit differs from the reviewed application.")
+            with installation_lock(SYSTEM_STORE):
+                snapshot, receipt = prepare_committed_bundle(
+                    matches[0],
+                    SYSTEM_STORE / "objects",
+                    TRANSACTIONS,
+                    policy,
+                    "x86_64",
+                    approved_plan=staged["plan"],
+                )
 
             publication_review = {
                 "publisher": matches[0]["manifest"]["publisher"],
@@ -420,6 +405,11 @@ def install_system_application(
                 ),
                 "publicationSha256": receipt["sha256"],
             }
+
+            if dependent:
+                publication_review["dependencyEnvironment"] = publication_details(
+                    snapshot, committed["receiptSha256"],
+                )
 
             if not authorize(
                 publication_review,
@@ -435,6 +425,7 @@ def install_system_application(
             publication = publish(
                 snapshot.name,
                 receipt["sha256"],
+                reflink=dependent,
             )
 
             result.update({
@@ -467,6 +458,12 @@ def install_system_application(
 
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
+
+    if argv and argv[0] in (
+        "list-orphans", "reclaim", "recover-reclamation"
+    ):
+        from .system_reclamation import main as reclamation_main
+        return reclamation_main(argv)
 
     if argv and argv[0] in ("remove", "recover-removal"):
         from .system_removal import main as removal_main

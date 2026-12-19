@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 
 from .package import (
+    PACKAGE_TYPES,
     SHA256,
     unique_object,
     valid_identifier,
@@ -26,84 +27,89 @@ class TrustError(ValueError):
     pass
 
 
+def _grant(entry, *, legacy):
+    fields = {"keys", "packages", "applications"}
+    if not isinstance(entry, dict):
+        raise TrustError("Invalid publisher entry.")
+    if not legacy and "type" in entry:
+        fields.add("type")
+        if not isinstance(entry["type"], str) or entry["type"] not in PACKAGE_TYPES:
+            raise TrustError("Invalid package type restriction.")
+    if set(entry) != fields:
+        raise TrustError("Invalid publisher entry.")
+
+    keys = entry["keys"]
+    if (
+        not isinstance(keys, list) or not keys
+        or not all(isinstance(key, str) and SHA256.fullmatch(key) for key in keys)
+        or len(keys) != len(set(keys))
+    ):
+        raise TrustError("Invalid publisher keys.")
+
+    for field in ("packages", "applications"):
+        identities = entry[field]
+        if (
+            not isinstance(identities, list)
+            or not all(valid_identifier(identity) for identity in identities)
+            or len(identities) != len(set(identities))
+        ):
+            raise TrustError("Invalid trusted identities.")
+
+    if "type" in entry and (
+        not entry["packages"]
+        or (entry["type"] == "application") != bool(entry["applications"])
+    ):
+        raise TrustError("Invalid identities for constrained package type.")
+    return {
+        "keys": frozenset(keys),
+        "packages": frozenset(entry["packages"]),
+        "applications": frozenset(entry["applications"]),
+        "type": entry.get("type"),
+    }
+
+
 class PublisherTrustPolicy:
+    """Each package belongs to exactly one grant. Grants are never combined."""
 
     def __init__(self, document):
         if (
             not isinstance(document, dict)
-            or set(document) != {
-                "formatVersion", "publishers"
-            }
+            or set(document) != {"formatVersion", "publishers"}
             or type(document["formatVersion"]) is not int
-            or document["formatVersion"] != 1
+            or document["formatVersion"] not in (1, 2)
             or not isinstance(document["publishers"], dict)
         ):
             raise TrustError("Invalid publisher trust policy.")
 
+        legacy = document["formatVersion"] == 1
         self._publishers = {}
-
-        package_owners = set()
-        application_owners = set()
-
+        packages = set()
+        applications = set()
         for publisher, entry in document["publishers"].items():
-
-            if (
-                not valid_identifier(publisher)
-                or not isinstance(entry, dict)
-                or set(entry) != {
-                    "keys", "packages", "applications"
-                }
-            ):
+            if not valid_identifier(publisher) or not isinstance(entry, dict):
                 raise TrustError("Invalid publisher entry.")
+            if legacy:
+                entries = [entry]
+            elif set(entry) == {"grants"}:
+                entries = entry["grants"]
+            else:
+                raise TrustError("Invalid publisher entry.")
+            if not isinstance(entries, list) or not entries:
+                raise TrustError("Expected publisher grants.")
 
-            keys = entry["keys"]
-
-            if (
-                not isinstance(keys, list)
-                or not keys
-                or not all(
-                    isinstance(key, str)
-                    and SHA256.fullmatch(key)
-                    for key in keys
-                )
-                or len(keys) != len(set(keys))
-            ):
-                raise TrustError("Invalid publisher keys.")
-
-            for field in ("packages", "applications"):
-                identities = entry[field]
-
-                if (
-                    not isinstance(identities, list)
-                    or not all(
-                        valid_identifier(identity)
-                        for identity in identities
-                    )
-                    or len(identities) != len(set(identities))
-                ):
-                    raise TrustError(
-                        "Invalid trusted identities."
-                    )
-
-            packages = frozenset(entry["packages"])
-            applications = frozenset(entry["applications"])
-
-            if (
-                packages & package_owners
-                or applications & application_owners
-            ):
-                raise TrustError(
-                    "Conflicting publisher ownership."
-                )
-
-            package_owners.update(packages)
-            application_owners.update(applications)
-
-            self._publishers[publisher] = {
-                "keys": frozenset(keys),
-                "packages": packages,
-                "applications": applications,
-            }
+            by_package = {}
+            keys = set()
+            for item in entries:
+                grant = _grant(item, legacy=legacy)
+                if (packages.intersection(grant["packages"])
+                        or applications.intersection(grant["applications"])):
+                    raise TrustError("Conflicting publisher ownership.")
+                packages.update(grant["packages"])
+                applications.update(grant["applications"])
+                keys.update(grant["keys"])
+                for package in grant["packages"]:
+                    by_package[package] = grant
+            self._publishers[publisher] = (keys, by_package)
 
     def require(self, record):
         """Require an authenticated artifact to meet trust policy."""
@@ -150,6 +156,14 @@ class PublisherTrustPolicy:
             "installationAuthorized": False,
         }
 
+    def require_library_grant(self, record):
+        """A legacy publisher grant never implicitly authorizes shared code."""
+        self._require_identity(record)
+        manifest = record["manifest"]
+        _, grants = self._publishers[manifest["publisher"]]
+        if grants[manifest["package"]]["type"] != "library":
+            raise TrustError("Protected dependencies need an explicit library grant.")
+
     def _require_identity(self, record):
         manifest = validate_manifest(
             record.get("manifest")
@@ -160,27 +174,56 @@ class PublisherTrustPolicy:
         if publisher not in self._publishers:
             raise TrustError("Untrusted publisher.")
 
-        policy = self._publishers[publisher]
+        keys, by_package = self._publishers[publisher]
         fingerprint = record.get("publisherKeySha256")
-
-        if (
-            not isinstance(fingerprint, str)
-            or fingerprint not in policy["keys"]
-        ):
+        if not isinstance(fingerprint, str) or fingerprint not in keys:
             raise TrustError("Untrusted publisher key.")
 
-        if manifest["package"] not in policy["packages"]:
-            raise TrustError(
-                "Publisher does not own package identity."
-            )
+        grant = by_package.get(manifest["package"])
+        if grant is None:
+            raise TrustError("Publisher does not own package identity.")
+        if fingerprint not in grant["keys"]:
+            raise TrustError("Key not authorized for this package.")
+        if grant["type"] is not None and manifest["type"] != grant["type"]:
+            raise TrustError("Unauthorized package type.")
+        if not set(manifest["applications"]).issubset(grant["applications"]):
+            raise TrustError("Publisher does not own application identity.")
 
-        if not set(manifest["applications"]).issubset(
-            policy["applications"]
-        ):
-            raise TrustError(
-                "Publisher does not own application identity."
-            )
 
+def _document(content):
+    if not isinstance(content, bytes) or len(content) > MAX_POLICY_SIZE:
+        raise TrustError("Invalid trust policy size.")
+    return json.loads(content, object_pairs_hook=unique_object)
+
+
+def parse_policy(content):
+    """Validate policy bytes. Only load_policy checks filesystem protection."""
+    return PublisherTrustPolicy(_document(content))
+
+
+def plan_application_grant(content, *, publisher, key, package, application):
+    """Return candidate bytes only. Existing grants and ownership are immutable."""
+    document = _document(content)
+    PublisherTrustPolicy(document)
+    if not valid_identifier(publisher):
+        raise TrustError("Invalid publisher.")
+    owners = document["publishers"]
+    if document["formatVersion"] == 1:
+        for name, entry in owners.items():
+            owners[name] = {"grants": [entry]}
+        document["formatVersion"] = 2
+    owners.setdefault(publisher, {"grants": []})["grants"].append({
+        "keys": [key],
+        "packages": [package],
+        "applications": [application],
+        "type": "application",
+    })
+    # Ownership must remain disjoint even within one publisher.
+    PublisherTrustPolicy(document)
+    encoded = (json.dumps(document, sort_keys=True, indent=2) + "\n").encode()
+    if len(encoded) > MAX_POLICY_SIZE:
+        raise TrustError("Trust policy exceeds size limit.")
+    return encoded
 
 
 def validate_protection(information, owner):
@@ -193,7 +236,7 @@ def validate_protection(information, owner):
         )
 
 
-def load_policy(path, *, owner=0):
+def read_policy_bytes(path, *, owner=0):
     """Read a policy through protected filesystem components.
 
     The owner override is reserved for isolated development tests.
@@ -282,12 +325,12 @@ def load_policy(path, *, owner=0):
     finally:
         os.close(descriptor)
 
-    return PublisherTrustPolicy(
-        json.loads(
-            content,
-            object_pairs_hook=unique_object,
-        )
-    )
+    return content
+
+
+def load_policy(path, *, owner=0):
+    """Load and validate a protected policy, preserving version 1 semantics."""
+    return parse_policy(read_policy_bytes(path, owner=owner))
 
 
 def load_system_policy():

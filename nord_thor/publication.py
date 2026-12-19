@@ -1,5 +1,6 @@
 """Bridge committed Thor packages to Nord application publication."""
 
+import copy
 import os
 import shutil
 import tempfile
@@ -34,6 +35,7 @@ def publish_committed_application(
     trust_policy,
     *,
     approve,
+    dependency_commit=None,
 ):
     """Publish a committed application into an isolated NordOS tree.
 
@@ -86,12 +88,12 @@ def publish_committed_application(
         if (
             manifest["type"] != "application"
             or len(manifest["applications"]) != 1
-            or manifest["dependencies"]
+            or bool(manifest["dependencies"]) != (dependency_commit is not None)
             or architecture != "x86_64"
         ):
             raise PublicationBridgeError(
-                "Initial publication supports standalone "
-                "x86_64 applications only."
+                "Expected one native x86_64 application and a matching "
+                "commit for any dependencies."
             )
 
         trust_policy.require_installed(record)
@@ -150,6 +152,13 @@ def publish_committed_application(
                     "Expected exactly one native app bundle."
                 )
 
+            binding = None
+            if dependency_commit is not None:
+                from .native_dependencies import materialize_runtime
+                binding = materialize_runtime(
+                    store, record, trust_policy, dependency_commit, bundles[0],
+                )
+
             sandbox.mkdir(mode=0o700, exist_ok=True)
             validate_staging_root(sandbox)
 
@@ -189,6 +198,7 @@ def publish_committed_application(
                 bundles[0].name,
                 quarantine,
                 os.geteuid(),
+                reflink=binding is not None,
             )
 
             try:
@@ -212,7 +222,10 @@ def publish_committed_application(
                     "publicationSha256": digest,
                 }
 
-                if approve(review) is not True:
+                if binding is not None:
+                    review["dependencyEnvironment"] = binding
+
+                if approve(copy.deepcopy(review)) is not True:
                     raise PublicationBridgeError(
                         "Application publication denied."
                     )
@@ -231,6 +244,7 @@ def publish_committed_application(
                     digest,
                     registered_ids=api.installed_applications(),
                     owner=os.geteuid(),
+                    reflink=binding is not None,
                 )
 
                 verify_published(

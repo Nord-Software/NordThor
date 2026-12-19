@@ -9,8 +9,13 @@ import uuid
 from pathlib import Path
 
 from .approval import authorize
-from .installation import installation_lock
+from .installation import (
+    InstallationError,
+    installation_lock,
+    require_no_pending_transactions,
+)
 from .inventory import PackageInventory
+from .inventory_lookup import matching_record
 from .removal import RemovalError, review_removal
 from .resolver import package_identity
 from .staging import sync_directory, validate_staging_root
@@ -57,19 +62,6 @@ def locations(store):
     validate_staging_root(quarantine)
 
     return store, applications, quarantine
-
-
-def matching_record(inventory, identity):
-    matches = [
-        record
-        for record in inventory.installed(identity[0])
-        if package_identity(record["manifest"]) == identity
-    ]
-
-    if len(matches) > 1:
-        raise RemovalError("Ambiguous inventory state.")
-
-    return matches[0] if matches else None
 
 
 def recover_locked(store, applications, inventory):
@@ -222,10 +214,10 @@ def _remove_application(
 
         pending = store / "removal-pending"
 
-        if os.path.lexists(pending):
-            raise RemovalError(
-                "Interrupted removal requires recovery."
-            )
+        try:
+            require_no_pending_transactions(store)
+        except InstallationError as error:
+            raise RemovalError(str(error)) from error
 
         def inspect():
             review = review_removal(

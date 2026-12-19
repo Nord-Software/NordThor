@@ -93,6 +93,11 @@ def transaction_metadata(challenge):
     operation = challenge["operation"]
     review = challenge["review"]
 
+    # The legacy preview program can display only one package.
+    # Never present a multi-package transaction as a standalone application.
+    if "dependencyEnvironment" in review:
+        raise ValueError("Use the protected session or administrative console.")
+
     if operation == "install":
         packages = review["plan"]["packages"]
 

@@ -29,6 +29,22 @@ class InstallationError(ValueError):
     pass
 
 
+PENDING_TRANSACTIONS = (
+    "removal-pending",
+    "reclamation-pending",
+)
+
+
+def require_no_pending_transactions(store):
+    """Reject package mutations until interrupted work is recovered."""
+
+    for name in PENDING_TRANSACTIONS:
+        if os.path.lexists(store / name):
+            raise InstallationError(
+                f"Interrupted transaction requires recovery: {name}"
+            )
+
+
 @contextmanager
 def installation_lock(root):
     descriptor = os.open(
@@ -224,6 +240,7 @@ def _commit_transaction(
     architecture,
     *,
     approve,
+    validate_payload=None,
 ):
     """Internal transaction engine.
 
@@ -257,6 +274,8 @@ def _commit_transaction(
     validate_staging_root(objects)
 
     with installation_lock(store):
+        require_no_pending_transactions(store)
+
         with closing(
             inventory.connect(writable=True)
         ) as database, database:
@@ -329,6 +348,9 @@ def _commit_transaction(
                         scratch,
                     )
 
+                    if validate_payload is not None:
+                        validate_payload(record, objects / record["artifactSha256"] / "payload")
+
                 for record in prepared["packages"]:
                     artifact = record["artifactSha256"]
 
@@ -350,6 +372,9 @@ def _commit_transaction(
                         architecture,
                         scratch,
                     )
+
+                    if validate_payload is not None:
+                        validate_payload(record, source / "payload")
 
                     if (
                         destination.exists()

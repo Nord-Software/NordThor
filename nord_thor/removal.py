@@ -44,10 +44,9 @@ def review_removal(
     if (
         manifest["type"] != "application"
         or len(manifest["applications"]) != 1
-        or manifest["dependencies"]
     ):
         raise RemovalError(
-            "Initial removal supports standalone applications only."
+            "Expected one native application for removal."
         )
 
     application = manifest["applications"][0]
