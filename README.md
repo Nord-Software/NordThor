@@ -21,8 +21,8 @@ reuse, and recoverable package removal.
 Publishing an installed application is a separate authorized operation.
 User registration and launch go through the Nord User API. A production
 package repository and OS update service are not part of this workflow.
-See the [application lifecycle](https://github.com/serjykalstryke/NordOS/blob/main/implementations/nordos-independent/tests/write-lifecycle.md) and
-[protected dependency reuse](https://github.com/serjykalstryke/NordOS/blob/main/implementations/nordos-independent/tests/dependency-reuse.md) tests.
+See the [application lifecycle](https://github.com/Nord-Software/NordOS/blob/main/implementations/nordos-independent/tests/write-lifecycle.md) and
+[protected dependency reuse](https://github.com/Nord-Software/NordOS/blob/main/implementations/nordos-independent/tests/dependency-reuse.md) tests.
 
 ## Development
 
@@ -32,7 +32,7 @@ See the [application lifecycle](https://github.com/serjykalstryke/NordOS/blob/ma
 
 ## Specification
 
-https://github.com/serjykalstryke/NordOS/blob/main/docs/architecture/THOR.md
+https://github.com/Nord-Software/NordOS/blob/main/docs/architecture/THOR.md
 
 ## Publisher authentication
 
